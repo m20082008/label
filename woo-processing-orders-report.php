@@ -492,6 +492,69 @@ if (! class_exists('WPR_Processing_Orders_Report')) {
             return current_user_can('manage_woocommerce');
         }
 
+        private function get_admin_user_ids()
+        {
+            $admin_users = get_users([
+                'role' => 'administrator',
+                'fields' => 'ID',
+            ]);
+
+            if (! is_array($admin_users)) {
+                return [];
+            }
+
+            return array_values(array_unique(array_filter(array_map('absint', $admin_users))));
+        }
+
+        private function get_log_query_scope()
+        {
+            if (current_user_can('manage_woocommerce')) {
+                return [
+                    'where_sql' => '',
+                    'params' => [],
+                ];
+            }
+
+            if (! $this->current_user_has_role('formeditor')) {
+                return [
+                    'where_sql' => 'WHERE 1=0',
+                    'params' => [],
+                ];
+            }
+
+            $admin_user_ids = $this->get_admin_user_ids();
+            if (empty($admin_user_ids)) {
+                return [
+                    'where_sql' => 'WHERE 1=0',
+                    'params' => [],
+                ];
+            }
+
+            $placeholders = implode(',', array_fill(0, count($admin_user_ids), '%d'));
+
+            return [
+                'where_sql' => "WHERE created_by IN ({$placeholders})",
+                'params' => $admin_user_ids,
+            ];
+        }
+
+        private function current_user_can_access_log($log)
+        {
+            if (current_user_can('manage_woocommerce')) {
+                return true;
+            }
+
+            if (! $this->current_user_has_role('formeditor')) {
+                return false;
+            }
+
+            if (! $log || ! isset($log->created_by)) {
+                return false;
+            }
+
+            return in_array((int) $log->created_by, $this->get_admin_user_ids(), true);
+        }
+
         public function __construct()
         {
             add_action('admin_menu', [$this, 'register_menu']);
@@ -880,19 +943,21 @@ if (! class_exists('WPR_Processing_Orders_Report')) {
             $can_delete_logs = $this->current_user_can_delete_logs();
             $per_page = 25;
             $current_page = isset($_GET['wpr_logs_page']) ? max(1, absint($_GET['wpr_logs_page'])) : 1;
-            $total_logs = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$table_name}");
+            $scope = $this->get_log_query_scope();
+            $total_count_query = "SELECT COUNT(*) FROM {$table_name} {$scope['where_sql']}";
+            if (empty($scope['params'])) {
+                $total_logs = (int) $wpdb->get_var($total_count_query);
+            } else {
+                $total_logs = (int) $wpdb->get_var($wpdb->prepare($total_count_query, $scope['params']));
+            }
             $total_pages = max(1, (int) ceil($total_logs / $per_page));
             if ($current_page > $total_pages) {
                 $current_page = $total_pages;
             }
             $offset = ($current_page - 1) * $per_page;
-            $logs = $wpdb->get_results(
-                $wpdb->prepare(
-                    "SELECT * FROM {$table_name} ORDER BY id DESC LIMIT %d OFFSET %d",
-                    $per_page,
-                    $offset
-                )
-            );
+            $list_query = "SELECT * FROM {$table_name} {$scope['where_sql']} ORDER BY id DESC LIMIT %d OFFSET %d";
+            $list_params = array_merge($scope['params'], [$per_page, $offset]);
+            $logs = $wpdb->get_results($wpdb->prepare($list_query, $list_params));
 
             echo '<div class="wrap">';
             echo '<h1>لاگ چاپ لیبل کلی</h1>';
@@ -1276,11 +1341,6 @@ if (! class_exists('WPR_Processing_Orders_Report')) {
                 wp_die('سفارش در حال انجامی برای چاپ لیبل وجود ندارد.');
             }
 
-            $order_ids_for_log = array_map(static function ($order) {
-                return (int) $order->get_id();
-            }, $orders);
-            $this->create_label_print_log($stats_data, $order_ids_for_log);
-
             echo '<!DOCTYPE html><html lang="fa" dir="rtl"><head><meta charset="UTF-8">';
             echo '<meta name="viewport" content="width=device-width, initial-scale=1.0">';
             echo '<title>چاپ لیبل کلی سفارش‌های در حال انجام</title>';
@@ -1382,6 +1442,9 @@ if (! class_exists('WPR_Processing_Orders_Report')) {
             if (! $log) {
                 wp_die('لاگ چاپ پیدا نشد.');
             }
+            if (! $this->current_user_can_access_log($log)) {
+                wp_die('شما دسترسی لازم برای مشاهده این لاگ را ندارید.');
+            }
 
             $order_ids = json_decode((string) $log->order_ids, true);
             if (! is_array($order_ids)) {
@@ -1415,6 +1478,9 @@ if (! class_exists('WPR_Processing_Orders_Report')) {
             $log = $this->get_label_log($log_id);
             if (! $log) {
                 wp_die('لاگ چاپ پیدا نشد.');
+            }
+            if (! $this->current_user_can_access_log($log)) {
+                wp_die('شما دسترسی لازم برای مشاهده این لاگ را ندارید.');
             }
 
             $order_ids = json_decode((string) $log->order_ids, true);
@@ -1450,6 +1516,9 @@ if (! class_exists('WPR_Processing_Orders_Report')) {
             $log = $this->get_label_log($log_id);
             if (! $log) {
                 wp_die('لاگ چاپ پیدا نشد.');
+            }
+            if (! $this->current_user_can_access_log($log)) {
+                wp_die('شما دسترسی لازم برای مشاهده این لاگ را ندارید.');
             }
 
             $order_ids = json_decode((string) $log->order_ids, true);
@@ -1554,19 +1623,21 @@ if (! class_exists('WPR_Processing_Orders_Report')) {
             $table_name = $wpdb->prefix . self::LABEL_LOG_TABLE_SUFFIX;
             $per_page = 25;
             $current_page = isset($_GET['wpr_logs_page']) ? max(1, absint($_GET['wpr_logs_page'])) : 1;
-            $total_logs = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$table_name}");
+            $scope = $this->get_log_query_scope();
+            $total_count_query = "SELECT COUNT(*) FROM {$table_name} {$scope['where_sql']}";
+            if (empty($scope['params'])) {
+                $total_logs = (int) $wpdb->get_var($total_count_query);
+            } else {
+                $total_logs = (int) $wpdb->get_var($wpdb->prepare($total_count_query, $scope['params']));
+            }
             $total_pages = max(1, (int) ceil($total_logs / $per_page));
             if ($current_page > $total_pages) {
                 $current_page = $total_pages;
             }
             $offset = ($current_page - 1) * $per_page;
-            $logs = $wpdb->get_results(
-                $wpdb->prepare(
-                    "SELECT * FROM {$table_name} ORDER BY id DESC LIMIT %d OFFSET %d",
-                    $per_page,
-                    $offset
-                )
-            );
+            $list_query = "SELECT * FROM {$table_name} {$scope['where_sql']} ORDER BY id DESC LIMIT %d OFFSET %d";
+            $list_params = array_merge($scope['params'], [$per_page, $offset]);
+            $logs = $wpdb->get_results($wpdb->prepare($list_query, $list_params));
 
             ob_start();
             echo '<div class="wpr-logs-shortcode">';
